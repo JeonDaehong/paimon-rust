@@ -35,6 +35,7 @@ use arrow_array::{
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+use arrow_select::concat::concat_batches;
 use futures::StreamExt;
 use paimon::arrow::paimon_type_to_arrow;
 use paimon::spec::{
@@ -659,6 +660,41 @@ async fn partial_update_raw_nested_accumulator_normalizes_on_next_agg_or_retract
             scan_keyed_items(&table).await,
             expected,
             "{function}, {final_kind}"
+        );
+    }
+}
+
+/// Java PrimaryKeySimpleTableTest#testNestedUpdateWithoutKeyRetractsOneOfTwoEqualRows.
+#[tokio::test]
+async fn aggregation_nested_update_without_key_retracts_one_of_two_equal_rows() {
+    for same_commit in [false, true] {
+        let path = format!("memory:/rowkind_field/nested_retract_one_copy_{same_commit}");
+        let items_type = keyed_items_type();
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("items", items_type.clone())
+            .primary_key(["id"])
+            .option("bucket", "1")
+            .option("merge-engine", "aggregation")
+            .option("fields.items.aggregate-function", "nested_update")
+            .build()
+            .unwrap();
+        let (file_io, table) = memory_table(&path, TableSchema::new(0, &schema));
+        setup_dirs(&file_io, &path).await;
+        persist_table_schema(&file_io, &path, table.schema()).await;
+        let insert = nested_items_batch(&items_type, None, Some(&[(1, 2), (1, 2), (2, 5)]), 0);
+        let update_before = nested_items_batch(&items_type, None, Some(&[(1, 2)]), 1);
+        if same_commit {
+            let batch = concat_batches(&insert.schema(), [&insert, &update_before]).unwrap();
+            write_batch(&table, &batch).await;
+        } else {
+            write_batch(&table, &insert).await;
+            write_batch(&table, &update_before).await;
+        }
+        assert_eq!(
+            scan_keyed_items(&table).await,
+            vec![(1, 2), (2, 5)],
+            "same_commit={same_commit}"
         );
     }
 }

@@ -596,7 +596,19 @@ impl FieldAggregator for NestedAgg {
             }
             let retract = values.slice(index, 1);
             let target = self.row(retract.as_ref())?;
-            if !self.key_indices.is_empty() && !self.key_is_valid(target)? {
+            if self.key_indices.is_empty() {
+                // Rows are appended without a nested key, so one retracted
+                // row removes one copy.
+                if let Some(index) = self
+                    .rows
+                    .iter()
+                    .position(|candidate| candidate.as_ref() == retract.as_ref())
+                {
+                    self.rows.remove(index);
+                }
+                continue;
+            }
+            if !self.key_is_valid(target)? {
                 continue;
             }
             let key_indices = self.key_indices.clone();
@@ -606,13 +618,9 @@ impl FieldAggregator for NestedAgg {
                     .as_any()
                     .downcast_ref::<StructArray>()
                     .expect("stored Struct row");
-                if key_indices.is_empty() {
-                    candidate != target
-                } else {
-                    !key_indices
-                        .iter()
-                        .all(|&i| candidate.column(i).as_ref() == target.column(i).as_ref())
-                }
+                !key_indices
+                    .iter()
+                    .all(|&i| candidate.column(i).as_ref() == target.column(i).as_ref())
             });
         }
         Ok(())
@@ -923,6 +931,28 @@ mod tests {
             .collect();
         rows.sort_unstable();
         rows
+    }
+
+    /// Like `collect`, each retracted row cancels one appended copy.
+    #[test]
+    fn retract_without_nested_key_removes_one_copy_per_row() {
+        let (data_type, _) = input();
+        let mut agg =
+            NestedAgg::new("nested_update", "items", &data_type, &HashMap::new()).unwrap();
+        agg.agg(
+            &rows_cell(&[(1, 2, 0), (1, 2, 0), (2, 5, 0), (1, 2, 0)]).1,
+            0,
+        )
+        .unwrap();
+        agg.retract(&rows_cell(&[(1, 2, 0)]).1, 0).unwrap();
+        assert_eq!(sorted_rows(&agg), vec![(1, 2, 0), (1, 2, 0), (2, 5, 0)]);
+        // More copies than are left, and a row that was never added.
+        agg.retract(
+            &rows_cell(&[(1, 2, 0), (1, 2, 0), (1, 2, 0), (3, 0, 0)]).1,
+            0,
+        )
+        .unwrap();
+        assert_eq!(sorted_rows(&agg), vec![(2, 5, 0)]);
     }
 
     /// Three versions of each of 2000 keys arrive out of sequence order;
